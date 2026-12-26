@@ -6,6 +6,7 @@
 # ///
 
 # Note: naming this script tokenize.py *breaks* transformers
+from itertools import chain
 from pathlib import Path
 from typing import Optional
 
@@ -174,46 +175,33 @@ def tokenize_example_worker(args: tuple) -> dict:
         raise ValueError(f"unknown example type {type(example)}")
     return {"tokens": tokens, "mask": mask}
 
-def process_single_file(ds_iter, key, file_name: str, vocab_size: int, max_tokens: int, masking: bool, seq_len: int, pool) -> tuple[bool, int]:
-    def example_generator(f: TokenizedDataFileWriter):
-        try:
-            while f.n_tokens < max_tokens:
-                yield next(ds_iter), key, seq_len
-        except StopIteration:
-            return
-
-    has_more_data = False
+def process_single_file(tokenized_examples, file_name: str, vocab_size: int, max_tokens: int, masking: bool) -> int:
     with TokenizedDataFileWriter(file_name, vocab_size, masking=masking) as f:
-        tokenized_examples = pool.imap(
-            tokenize_example_worker,
-            example_generator(f),
-            chunksize=256
-        )
-
         for tokens in tokenized_examples:
             f.add_document(**tokens)
-
             if f.n_tokens >= max_tokens:
-                has_more_data = True
                 break
-
-        return has_more_data, f.n_tokens
+        return f.n_tokens
 
 
 def process_dataset(file_name: str, ds, tokenizer, key, split_name: str, max_tokens: int = None, *, model_name: str, is_tiny: bool = False, first_is_eval: int = -1, masking: bool = False, seq_len: int = None):
     num_processes = max(1, min(mp.cpu_count() // 2, 8))
 
-    ds_iter = iter(ds)
     file_index = 0
     total_tokens = 0
     max_size = 100_000_000
-    if max_tokens and max_tokens < max_size:
-        max_size = max_tokens
 
     Path(f"{file_name}").mkdir(parents=True, exist_ok=True)
 
     with mp.Pool(processes=num_processes, initializer=init_worker, initargs=(model_name,)) as pool:
-        while True:
+        # imap can read ahead by many documents. Keep one ordered iterator
+        # across files so rotating the writer never discards pending results.
+        tokenized_examples = pool.imap(
+            tokenize_example_worker,
+            ((example, key, seq_len) for example in ds),
+            chunksize=256,
+        )
+        for first in tokenized_examples:
             if first_is_eval > 0:
                 if file_index == 0:
                     max_size = first_is_eval
@@ -226,14 +214,14 @@ def process_dataset(file_name: str, ds, tokenizer, key, split_name: str, max_tok
             else:
                 output_filename = f"{file_name}/{split_name}-{file_index:03d}.bin"
 
-            has_more_data, tokens_written = process_single_file(ds_iter, key, output_filename, tokenizer.vocab_size, max_size, masking, seq_len, pool)
+            limit = min(max_size, max_tokens - total_tokens) if max_tokens else max_size
+            tokens_written = process_single_file(
+                chain((first,), tokenized_examples), output_filename, tokenizer.vocab_size, limit, masking
+            )
 
             total_tokens += tokens_written
             print(f"Completed file {output_filename} with {tokens_written:,} tokens")
             file_index += 1
-
-            if not has_more_data:
-                break
 
             if max_tokens and total_tokens >= max_tokens:
                 break
